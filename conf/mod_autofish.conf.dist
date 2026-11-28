@@ -80,3 +80,52 @@ AutoFish.RequiredItemId = 0
 #        Default:     0
 #
 AutoFish.RequiredEquipId = 0
+
+########################################
+# Tofu Worldview: Auto-Fishing toggle (fork cdenq/wow-tofuworld-autofish)
+########################################
+#
+#    The settings above drive upstream's behavior for the normal Fishing spell (auto-reel and one recast after each catch). Tofu Worldview runs with AutoFish.Enabled = 0, so normal Fishing is stock, and uses the toggle below instead.
+#
+#    AutoFish.Toggle.Enable
+#        Description: Teaches the Auto-Fishing spell (900020) to every character that knows Fishing (random and addclass bots excluded). Casting it toggles the buff "Fishing the Day Away..." (900021); while it is on, bites are reeled in and looted automatically and Fishing is recast until the buff ends. Needs the module's spell SQL and the client patch with both spells.
+#        Default:     0 - Disabled
+#                     1 - Enabled
+#
+AutoFish.Toggle.Enable = 0
+
+#
+#    AutoFish.Toggle.TickMs
+#        Description: How often, in milliseconds, a player with the buff is checked for a bite or a missing cast (minimum 50).
+#        Default:     200
+#
+AutoFish.Toggle.TickMs = 200
+
+#
+#    AutoFish.Toggle.RecastDelayMs
+#        Description: Delay, in milliseconds, before casting again after a catch.
+#        Default:     500
+#
+AutoFish.Toggle.RecastDelayMs = 500
+
+#
+#    AutoFish.Toggle.RetryDelayMs
+#        Description: Delay, in milliseconds, between cast attempts when a cast produced no bobber (no fishable water, interrupted, mounted).
+#        Default:     1000
+#
+AutoFish.Toggle.RetryDelayMs = 1000
+
+#
+#    AutoFish.Toggle.MaxFailedCasts
+#        Description: The buff ends after this many casts in a row produce no bobber. 0 never ends it for failed casts.
+#        Default:     5
+#
+AutoFish.Toggle.MaxFailedCasts = 5
+
+#
+#    AutoFish.Toggle.PreventAfk
+#        Description: While the buff is on, the AFK flag is cleared at every check, so the player never shows as AFK.
+#        Default:     1 - Enabled
+#                     0 - Disabled
+#
+AutoFish.Toggle.PreventAfk = 1
