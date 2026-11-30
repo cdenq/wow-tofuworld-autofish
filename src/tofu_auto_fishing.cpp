@@ -5,19 +5,22 @@
  * - a bobber with a bite is clicked for the player and the catch is looted straight into the bags;
  * - with no bobber out and nothing being cast, the player's highest Fishing rank is cast as a normal (non-triggered) spell, so the channel bar, the fishing pole requirement, and the stock errors all apply; it waits AutoFish.Toggle.RecastDelayMs after a catch and AutoFish.Toggle.RetryDelayMs after a cast that produced no bobber, and keeps trying;
  * - the AFK flag is cleared at every check (AutoFish.Toggle.PreventAfk).
+ * - with AutoFish.Toggle.BlockIdleLogout, CMSG_LOGOUT_REQUEST from the player's client is refused (SMSG_LOGOUT_RESPONSE result 2, "You can't log out now"), so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those are refused too while the buff is on; ending the buff (one step, or casting Auto-Fishing again) makes them work again. A closed client or a dropped connection still logs out.
  * The buff ends when the player moves (aura interrupt flag MOVE, removed by the core), unequips the fishing pole (the core removes item-dependent auras), enters combat, has a catch that does not fit in the bags (exact per-item check by Player::StoreLootItem; the loot window stays open so nothing is lost), fails AutoFish.Toggle.MaxFailedCasts casts in a row, casts Auto-Fishing again, cancels the buff, dies, or logs out.
  *
- * Runs in PlayerScript::OnPlayerUpdate (the player's map thread), so it only touches that player's own objects. Per-player state lives in Player::CustomData.
+ * Runs in PlayerScript::OnPlayerUpdate (the player's map thread), so it only touches that player's own objects. Per-player state lives in Player::CustomData. The logout check runs in ServerScript::CanPacketReceive, which WorldSession::Update calls just before the opcode's handler; CMSG_LOGOUT_REQUEST is PROCESS_THREADUNSAFE, so that is the world thread, the same thread and moment as the stock HandleLogoutRequestOpcode, which reads the player's auras too.
  * Random and addclass bots never learn the spell.
  *
  * Written against mod-playerbots/azerothcore-wotlk be923cb and cdenq/wow-tofuworld-playerbots tofu 877abcd.
  */
 
 #include "Chat.h"
+#include "CharacterPackets.h"
 #include "Config.h"
 #include "DataMap.h"
 #include "GameObject.h"
 #include "Log.h"
+#include "Opcodes.h"
 #include "LootMgr.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
@@ -27,6 +30,7 @@
 #include "SpellMgr.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
+#include "WorldPacket.h"
 #include "WorldSession.h"
 
 #include <string>
@@ -49,6 +53,7 @@ namespace TofuAutoFish
         uint32 retryDelayMs = 1000;
         uint32 maxFailedCasts = 5;
         bool preventAfk = true;
+        bool blockIdleLogout = false;
     };
 
     Settings settings;
@@ -311,6 +316,7 @@ public:
         settings.retryDelayMs = sConfigMgr->GetOption<uint32>("AutoFish.Toggle.RetryDelayMs", 1000);
         settings.maxFailedCasts = sConfigMgr->GetOption<uint32>("AutoFish.Toggle.MaxFailedCasts", 5);
         settings.preventAfk = sConfigMgr->GetOption<bool>("AutoFish.Toggle.PreventAfk", true);
+        settings.blockIdleLogout = sConfigMgr->GetOption<bool>("AutoFish.Toggle.BlockIdleLogout", false);
 
         if (settings.tickMs < 50)
             settings.tickMs = 50;
@@ -322,7 +328,36 @@ public:
             if (!sSpellMgr->GetSpellInfo(spellId))
                 LOG_ERROR("module", "mod-autofish (Tofu): spell {} is missing from spell_dbc; the module's SQL was not applied.", spellId);
 
-        LOG_INFO("module", "mod-autofish (Tofu): Auto-Fishing {} (tick {} ms, recast {} ms, retry {} ms, max failed casts {}, prevent AFK {}).", settings.enable ? "enabled" : "disabled", settings.tickMs, settings.recastDelayMs, settings.retryDelayMs, settings.maxFailedCasts, settings.preventAfk ? 1 : 0);
+        LOG_INFO("module", "mod-autofish (Tofu): Auto-Fishing {} (tick {} ms, recast {} ms, retry {} ms, max failed casts {}, prevent AFK {}, block idle logout {}).", settings.enable ? "enabled" : "disabled", settings.tickMs, settings.recastDelayMs, settings.retryDelayMs, settings.maxFailedCasts, settings.preventAfk ? 1 : 0, settings.blockIdleLogout ? 1 : 0);
+    }
+};
+
+class TofuAutoFishServerScript : public ServerScript
+{
+public:
+    TofuAutoFishServerScript() : ServerScript("TofuAutoFishServerScript", { SERVERHOOK_CAN_PACKET_RECEIVE }) { }
+
+    bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (packet.GetOpcode() != CMSG_LOGOUT_REQUEST || !settings.enable || !settings.blockIdleLogout)
+            return true;
+
+        // Bots have no client; whatever logs them out is left alone.
+        if (!session || session->IsHeadless())
+            return true;
+
+        Player* player = session->GetPlayer();
+        if (!player || !player->IsInWorld() || !player->HasAura(SPELL_FISHING_BUFF))
+            return true;
+
+        // The same refusal the stock handler sends for a duel or a GM freeze: the client shows "You can't log out now" and stays in the world.
+        WorldPackets::Character::LogoutResponse response;
+        response.LogoutResult = 2;
+        response.Instant = false;
+        session->SendPacket(response.Write());
+
+        ChatHandler(session).SendSysMessage("Auto-Fishing is on, so you were not logged out. Move or cast Auto-Fishing again to stop fishing, then log out.");
+        return false;
     }
 };
 
@@ -384,5 +419,6 @@ void AddSC_tofu_auto_fishing()
 {
     RegisterSpellScript(spell_tofu_auto_fishing);
     new TofuAutoFishWorldScript();
+    new TofuAutoFishServerScript();
     new TofuAutoFishPlayerScript();
 }
