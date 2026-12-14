@@ -4,14 +4,14 @@
  * Spell 900020 Auto-Fishing (spellbook, learned with Fishing) toggles buff 900021 "Fishing the Day Away...". While the buff is on, every AutoFish.Toggle.TickMs:
  * - a bobber with a bite is clicked for the player and the catch is looted straight into the bags;
  * - with no bobber out and nothing being cast, the player's highest Fishing rank is cast as a normal (non-triggered) spell, so the channel bar, the fishing pole requirement, and the stock errors all apply; it waits AutoFish.Toggle.RecastDelayMs after a catch and AutoFish.Toggle.RetryDelayMs after a cast that produced no bobber, and keeps trying;
- * - the AFK flag is cleared at every check (AutoFish.Toggle.PreventAfk).
- * - with AutoFish.Toggle.BlockIdleLogout, CMSG_LOGOUT_REQUEST from the player's client is refused (SMSG_LOGOUT_RESPONSE result 2, "You can't log out now"), so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those are refused too while the buff is on; ending the buff (one step, or casting Auto-Fishing again) makes them work again. A closed client or a dropped connection still logs out.
+ * - with AutoFish.Toggle.PreventAfk, the player never goes AFK: the client's AFK request (CMSG_MESSAGECHAT type CHAT_MSG_AFK, which the client sends both for its own idle auto-AFK and for a typed /afk) is dropped before the core handles it, an AFK flag already set is cleared when the buff starts, and the flag is cleared at every check as a fallback. Without the buff, AFK is stock.
+ * - with AutoFish.Toggle.BlockIdleLogout, CMSG_LOGOUT_REQUEST from the player's client is refused (SMSG_LOGOUT_RESPONSE result 2, "You can't log out now"), so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those are refused too while the buff is on; ending the buff (one step, or casting Auto-Fishing again) makes them work again. A closed client or a dropped connection still logs out. The chat explanation is sent once per buff session; later refusals send only the logout response, so an idle client that keeps asking does not fill the chat.
  * The buff ends when the player moves (aura interrupt flag MOVE, removed by the core), unequips the fishing pole (the core removes item-dependent auras), enters combat, has a catch that does not fit in the bags (exact per-item check by Player::StoreLootItem; the loot window stays open so nothing is lost), fails AutoFish.Toggle.MaxFailedCasts casts in a row, casts Auto-Fishing again, cancels the buff, dies, or logs out.
  *
- * Runs in PlayerScript::OnPlayerUpdate (the player's map thread), so it only touches that player's own objects. Per-player state lives in Player::CustomData. The logout check runs in ServerScript::CanPacketReceive, which WorldSession::Update calls just before the opcode's handler; CMSG_LOGOUT_REQUEST is PROCESS_THREADUNSAFE, so that is the world thread, the same thread and moment as the stock HandleLogoutRequestOpcode, which reads the player's auras too.
+ * Runs in PlayerScript::OnPlayerUpdate (the player's map thread), so it only touches that player's own objects. Per-player state lives in Player::CustomData. The logout and AFK checks run in ServerScript::CanPacketReceive, which WorldSession::Update calls just before the opcode's handler; CMSG_LOGOUT_REQUEST and CMSG_MESSAGECHAT are PROCESS_THREADUNSAFE, so that is the world thread, the same thread and moment as the stock handlers, which read and change the same player state.
  * Random and addclass bots never learn the spell.
  *
- * Written against mod-playerbots/azerothcore-wotlk be923cb and cdenq/wow-tofuworld-playerbots tofu 877abcd.
+ * Written against mod-playerbots/azerothcore-wotlk 03fe795 and cdenq/wow-tofuworld-playerbots tofu d730e36.
  */
 
 #include "Chat.h"
@@ -64,6 +64,7 @@ namespace TofuAutoFish
         uint32 waitMs = 0; // time left before the next cast attempt
         uint32 failedCasts = 0; // casts in a row that produced no bobber
         bool castPending = false; // a cast was made and no bobber has been seen since
+        bool logoutNoticeSent = false; // the "you were not logged out" chat line was sent in this buff session
 
         void Reset()
         {
@@ -71,6 +72,7 @@ namespace TofuAutoFish
             waitMs = 0;
             failedCasts = 0;
             castPending = false;
+            logoutNoticeSent = false;
         }
     };
 
@@ -188,6 +190,7 @@ namespace TofuAutoFish
         uint32 elapsed = state->tickTimer;
         state->tickTimer = 0;
 
+        // Fallback only: the AFK request is dropped in CanPacketReceive, so the flag should never be set here.
         if (settings.preventAfk && player->isAFK())
             player->ToggleAFK();
 
@@ -293,6 +296,8 @@ class spell_tofu_auto_fishing : public SpellScript
         }
 
         GetState(player)->Reset();
+        if (settings.preventAfk && player->isAFK())
+            player->ToggleAFK();
         player->AddAura(SPELL_FISHING_BUFF, player);
     }
 
@@ -339,10 +344,13 @@ public:
 
     bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
     {
-        if (packet.GetOpcode() != CMSG_LOGOUT_REQUEST || !settings.enable || !settings.blockIdleLogout)
+        uint16 opcode = packet.GetOpcode();
+        bool logout = opcode == CMSG_LOGOUT_REQUEST && settings.blockIdleLogout;
+        bool chat = opcode == CMSG_MESSAGECHAT && settings.preventAfk;
+        if (!settings.enable || (!logout && !chat))
             return true;
 
-        // Bots have no client; whatever logs them out is left alone.
+        // Bots have no client; whatever they send is left alone.
         if (!session || session->IsHeadless())
             return true;
 
@@ -350,14 +358,36 @@ public:
         if (!player || !player->IsInWorld() || !player->HasAura(SPELL_FISHING_BUFF))
             return true;
 
+        if (chat)
+            return !IsAfkRequest(player, packet);
+
         // The same refusal the stock handler sends for a duel or a GM freeze: the client shows "You can't log out now" and stays in the world.
         WorldPackets::Character::LogoutResponse response;
         response.LogoutResult = 2;
         response.Instant = false;
         session->SendPacket(response.Write());
 
-        ChatHandler(session).SendSysMessage("Auto-Fishing is on, so you were not logged out. Move or cast Auto-Fishing again to stop fishing, then log out.");
+        State* state = GetState(player);
+        if (!state->logoutNoticeSent)
+        {
+            state->logoutNoticeSent = true;
+            ChatHandler(session).SendSysMessage("Auto-Fishing is on, so you were not logged out. Move or cast Auto-Fishing again to stop fishing, then log out.");
+        }
         return false;
+    }
+
+private:
+    // True for a request that would set the AFK flag: chat type CHAT_MSG_AFK while the player is not AFK. The packet starts with the uint32 chat type (HandleMessagechatOpcode reads it the same way); a copy is read so the core's read position is untouched. With the flag already set (only possible if the fallback clear has not run yet) the request is let through, since it can only clear the flag or change the AFK message.
+    static bool IsAfkRequest(Player* player, WorldPacket const& packet)
+    {
+        if (player->isAFK() || packet.size() < sizeof(uint32))
+            return false;
+
+        WorldPacket copy(packet);
+        copy.rpos(0);
+        uint32 type = 0;
+        copy >> type;
+        return type == CHAT_MSG_AFK;
     }
 };
 
