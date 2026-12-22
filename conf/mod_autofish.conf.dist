@@ -132,7 +132,7 @@ AutoFish.Toggle.PreventAfk = 1
 
 #
 #    AutoFish.Toggle.BlockIdleLogout
-#        Description: While the buff is on, the server refuses the player's logout requests ("You can't log out now"), so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those are refused too until the buff ends (one step, or casting Auto-Fishing again). A closed client or a dropped connection still logs out. The chat explanation is sent once per buff session. Bots are not affected.
+#        Description: While the buff is on, the server does not answer the player's logout requests, so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those do nothing either until the buff ends (one step, or casting Auto-Fishing again). A closed client or a dropped connection still logs out. The chat explanation is sent once per buff session. Bots are not affected.
 #        Default:     0 - Disabled
 #                     1 - Enabled
 #

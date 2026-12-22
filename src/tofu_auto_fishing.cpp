@@ -5,13 +5,13 @@
  * - a bobber with a bite is clicked for the player and the catch is looted straight into the bags;
  * - with no bobber out and nothing being cast, the player's highest Fishing rank is cast as a normal (non-triggered) spell, so the channel bar, the fishing pole requirement, and the stock errors all apply; it waits AutoFish.Toggle.RecastDelayMs after a catch and AutoFish.Toggle.RetryDelayMs after a cast that produced no bobber, and keeps trying;
  * - with AutoFish.Toggle.PreventAfk, the player never goes AFK: the client's AFK request (CMSG_MESSAGECHAT type CHAT_MSG_AFK, which the client sends both for its own idle auto-AFK and for a typed /afk) is dropped before the core handles it, an AFK flag already set is cleared when the buff starts, and the flag is cleared at every check as a fallback. Without the buff, AFK is stock.
- * - with AutoFish.Toggle.BlockIdleLogout, CMSG_LOGOUT_REQUEST from the player's client is refused (SMSG_LOGOUT_RESPONSE result 2, "You can't log out now"), so the client's own inactivity logout does not end the session. The client sends the same request for Logout and Exit Game, so those are refused too while the buff is on; ending the buff (one step, or casting Auto-Fishing again) makes them work again. A closed client or a dropped connection still logs out. The chat explanation is sent once per buff session; later refusals send only the logout response, so an idle client that keeps asking does not fill the chat.
+ * - with AutoFish.Toggle.BlockIdleLogout, CMSG_LOGOUT_REQUEST from the player's client is dropped with no answer, so the client's own inactivity logout does not end the session. The client marks a logout as pending when it asks and does not ask again until it is answered; a refusal clears that mark, so an idle client prints its inactivity warning and asks again at once, over and over. When the buff ends, SMSG_LOGOUT_CANCEL_ACK clears the mark, and Logout, Exit Game, and the inactivity logout work as stock again. The client sends the same request for all three, so Logout and Exit Game do nothing while the buff is on; the chat explanation is sent once per buff session. A closed client or a dropped connection still logs out.
  * The buff ends when the player moves (aura interrupt flag MOVE, removed by the core), unequips the fishing pole (the core removes item-dependent auras), enters combat, has a catch that does not fit in the bags (exact per-item check by Player::StoreLootItem; the loot window stays open so nothing is lost), fails AutoFish.Toggle.MaxFailedCasts casts in a row, casts Auto-Fishing again, cancels the buff, dies, or logs out.
  *
  * Runs in PlayerScript::OnPlayerUpdate (the player's map thread), so it only touches that player's own objects. Per-player state lives in Player::CustomData. The logout and AFK checks run in ServerScript::CanPacketReceive, which WorldSession::Update calls just before the opcode's handler; CMSG_LOGOUT_REQUEST and CMSG_MESSAGECHAT are PROCESS_THREADUNSAFE, so that is the world thread, the same thread and moment as the stock handlers, which read and change the same player state.
  * Random and addclass bots never learn the spell.
  *
- * Written against mod-playerbots/azerothcore-wotlk 03fe795 and cdenq/wow-tofuworld-playerbots tofu d730e36.
+ * Written against mod-playerbots/azerothcore-wotlk 020e207 and cdenq/wow-tofuworld-playerbots tofu 1555b0f.
  */
 
 #include "Chat.h"
@@ -65,6 +65,7 @@ namespace TofuAutoFish
         uint32 failedCasts = 0; // casts in a row that produced no bobber
         bool castPending = false; // a cast was made and no bobber has been seen since
         bool logoutNoticeSent = false; // the "you were not logged out" chat line was sent in this buff session
+        bool logoutHeld = false; // a logout request was dropped and the client still waits for its answer; not cleared by Reset, only by ReleaseLogout
 
         void Reset()
         {
@@ -106,6 +107,17 @@ namespace TofuAutoFish
     {
         player->RemoveAurasDueToSpell(SPELL_FISHING_BUFF);
         ChatHandler(player->GetSession()).SendSysMessage(std::string("Fishing the Day Away has ended: ") + reason);
+    }
+
+    // Answers a logout request that was dropped while the buff was on: the client forgets it, so the next one (clicked or idle) is sent and handled as stock. Harmless when the client has already cancelled by itself.
+    void ReleaseLogout(Player* player)
+    {
+        State* state = player->CustomData.Get<State>(STATE_KEY);
+        if (!state || !state->logoutHeld)
+            return;
+
+        state->logoutHeld = false;
+        player->SendDirectMessage(WorldPackets::Character::LogoutCancelAck().Write());
     }
 
     // The bobber of the player's current Fishing channel, if any.
@@ -361,13 +373,9 @@ public:
         if (chat)
             return !IsAfkRequest(player, packet);
 
-        // The same refusal the stock handler sends for a duel or a GM freeze: the client shows "You can't log out now" and stays in the world.
-        WorldPackets::Character::LogoutResponse response;
-        response.LogoutResult = 2;
-        response.Instant = false;
-        session->SendPacket(response.Write());
-
+        // No answer: a refusal would make an idle client ask again at once. ReleaseLogout answers when the buff ends.
         State* state = GetState(player);
+        state->logoutHeld = true;
         if (!state->logoutNoticeSent)
         {
             state->logoutNoticeSent = true;
@@ -400,7 +408,11 @@ public:
     {
         // Cheap early exit for everyone without the buff (bots included).
         if (!settings.enable || !player->HasAura(SPELL_FISHING_BUFF))
+        {
+            if (!player->GetSession()->IsHeadless())
+                ReleaseLogout(player);
             return;
+        }
 
         Update(player, diff);
     }
